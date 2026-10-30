@@ -160,6 +160,14 @@ pub struct BrowserConfig {
     /// applies `|| 80`).
     #[serde(default)]
     pub line_length_max: Option<serde_json::Value>,
+    /// Rules whose findings the host removes from the report after the scan
+    /// (the CLI's `ignoreRules`, a rule outside every requested `--scope`).
+    /// Read in any mode, and only where one rule's finding stands in for
+    /// another's: a finding nobody will see speaks for nothing (a
+    /// `low-contrast` finding that vanishing ink would let take the place of
+    /// the element's size findings). No finding is filtered by it here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreported_rules: Vec<String>,
     /// The installed rule pack, when the host linked one in
     /// ([`crate::rule_pack`]). Not part of the JSON config: a pack is a Rust
     /// value, so it is skipped in both directions and a config parsed from
@@ -226,4 +234,11 @@ fn is_zero(v: &f64) -> bool {
 pub struct CollectResult {
     pub groups: Vec<FindingGroup>,
     pub page_level: Vec<BrowserFinding>,
+    /// Elements whose `low-contrast` verdict another finding now counts
+    /// (` (and N more)`): copies collapsed onto the pair's reporting element
+    /// and copies the SAFE_TAGS dedupe counted. A later pass that scores
+    /// contrast by element (the visual-contrast analyses and pixel reads)
+    /// treats them as reported.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collapsed: Vec<dom::ElId>,
 }

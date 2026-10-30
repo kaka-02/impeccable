@@ -335,7 +335,7 @@ pub fn tracking_is_crushed(tracking_em: f64, font_size_px: f64) -> bool {
 /// and the test stays cheap on long text.
 const SCRIPT_SAMPLE_CHARS: usize = 256;
 
-fn is_cjk_char(c: char) -> bool {
+pub(crate) fn is_cjk_char(c: char) -> bool {
     matches!(
         c as u32,
         0x1100..=0x11FF        // Hangul Jamo
@@ -472,22 +472,46 @@ pub fn is_monospace_family(font_family: &str) -> bool {
             .any(|w| matches!(w, "mono" | "monospace" | "monospaced" | "sfmono"))
 }
 
-/// JS `/[—]|--(?=\S)/g` match count over `body`.
-fn count_em_dashes(body: &str) -> usize {
+/// How many em dashes `body` sets: each `—` (a pair `——`, the Chinese
+/// dash, is one), each `--` written in its place
+/// (two hyphens and no more, followed by a non-space), and each `---` set
+/// between two letters or digits (the LaTeX and SmartyPants spelling). Any
+/// other longer run of hyphens is a rule, not a dash: terminal output and
+/// ASCII tables in a `<pre>` draw `----- Global (CDN) -----` (vps.dance's 139 of 140 "em
+/// dashes"), and a JS-era count that consumed the run two at a time read
+/// `----x` as two dashes.
+pub fn count_em_dashes(body: &str) -> usize {
     let chars: Vec<char> = body.chars().collect();
     let mut count = 0usize;
     let mut i = 0usize;
     while i < chars.len() {
         if chars[i] == '—' {
-            count += 1;
-            i += 1;
-        } else if chars[i] == '-'
-            && i + 2 < chars.len()
-            && chars[i + 1] == '-'
-            && !js::is_js_whitespace(chars[i + 2])
-        {
-            count += 1;
-            i += 2;
+            // Chinese sets its dash as two em dashes side by side (破折号,
+            // `——`): one mark, counted once (taste call r14-t6). Any other
+            // run counts each dash, as before.
+            let start = i;
+            while i < chars.len() && chars[i] == '—' {
+                i += 1;
+            }
+            count += if i - start == 2 { 1 } else { i - start };
+        } else if chars[i] == '-' {
+            let start = i;
+            while i < chars.len() && chars[i] == '-' {
+                i += 1;
+            }
+            let run = i - start;
+            let next = chars.get(i).copied();
+            if run == 2 && next.is_some_and(|c| !js::is_js_whitespace(c)) {
+                count += 1;
+            } else if run == 3
+                && start > 0
+                && chars[start - 1].is_alphanumeric()
+                && next.is_some_and(char::is_alphanumeric)
+            {
+                // `word---word` is the em dash of LaTeX and SmartyPants
+                // left unconverted; a table rule `|---|` is not.
+                count += 1;
+            }
         } else {
             i += 1;
         }
@@ -498,12 +522,20 @@ fn count_em_dashes(body: &str) -> usize {
 /// JS: checks.mjs#checkEmDashOveruse. Two gates (absolute floor + density)
 /// over already-rendered text. `None` for a non-string input.
 pub fn check_em_dash_overuse(text: Option<&str>) -> Vec<Finding> {
+    check_em_dash_overuse_less(text, 0)
+}
+
+/// [`check_em_dash_overuse`], with `separators` of the text's em dashes
+/// left out of the count: dashes the caller has read as list separators
+/// (a short term, a dash, its description), which set punctuation in no
+/// sentence.
+pub fn check_em_dash_overuse_less(text: Option<&str>, separators: usize) -> Vec<Finding> {
     re!(WS_RE, format!("{}+", WS));
     let body: String = match text {
         Some(t) => WS_RE.replace_all(t, " ").into_owned(),
         None => String::new(),
     };
-    let count = count_em_dashes(&body);
+    let count = count_em_dashes(&body).saturating_sub(separators);
     if count < EM_DASH_FLOOR {
         return vec![];
     }
@@ -649,10 +681,19 @@ mod tests {
     fn count_em_dashes_cases() {
         assert_eq!(count_em_dashes("a — b — c"), 2);
         assert_eq!(count_em_dashes("a--b"), 1);
+        assert_eq!(count_em_dashes("长白山——中国"), 1, "the Chinese paired dash is one mark");
+        assert_eq!(count_em_dashes("a — b ——— c"), 4, "a run of three counts each");
         assert_eq!(count_em_dashes("a-- b"), 0);
-        assert_eq!(count_em_dashes("----x"), 2);
-        assert_eq!(count_em_dashes("---x"), 1);
+        // A run longer than two is a rule, not a dash.
+        assert_eq!(count_em_dashes("----x"), 0);
+        assert_eq!(count_em_dashes("---x"), 0);
+        assert_eq!(count_em_dashes("word---word"), 1);
+        assert_eq!(count_em_dashes("|---|---|"), 0);
+        assert_eq!(count_em_dashes("word----word"), 0);
+        assert_eq!(count_em_dashes("----- Global (CDN) -----"), 0);
+        assert_eq!(count_em_dashes("a--b ---- c--d"), 2);
         assert_eq!(count_em_dashes("--"), 0);
+        assert_eq!(count_em_dashes("--x"), 1);
     }
 
     #[test]
