@@ -11,6 +11,7 @@
 //! system types and helpers ([`design_system`]).
 
 pub mod cdp_endpoint;
+pub mod changed;
 pub mod cli;
 pub mod config;
 pub mod design_system;
@@ -24,8 +25,11 @@ pub mod list_rules;
 pub mod profiler;
 pub mod project_tokens;
 pub mod regex_matchers;
+pub mod sarif;
 pub mod skills;
+pub mod unused_ignores;
 pub mod util;
+pub mod wiring;
 
 use impeccable_common::Io;
 
@@ -61,7 +65,9 @@ pub fn looks_like_detect_target(arg: &str, cwd: &str) -> bool {
 }
 
 /// The root `impeccable --help` text (`cli.js`).
-pub const ROOT_USAGE: &str = "Usage: impeccable <command> [options]
+pub const ROOT_USAGE: &str = "Impeccable: the bar for what you ship when you build with AI agents.
+
+Usage: impeccable <command> [options]
 
 Commands:
   detect [file-or-dir-or-url...]   Scan for UI anti-patterns and design quality issues
@@ -72,10 +78,18 @@ Commands:
   update                           Update skills to the latest version
   check                            Check if skill updates are available
   telemetry off|on|status          Turn the roll API's anonymous usage data off or on, or show it
-  login                            Sign in to your Impeccable account
+  login                            Pro and Team: installs the skills if needed, then signs in
   logout                           Sign out on this machine
-  whoami                           Show the signed-in account and whether it includes Pro rules
-  health on|off|forget|status      Save each full scan's counts to your account, or stop and delete them
+  taste                            Pro: read your taste for the kind of work (--focus web|slides|motion)
+  context                          Read project context and task-focused taste
+  whoami                           Show the signed-in account
+  status                           Show what Impeccable is connected to for you, and the one next step
+  walkthrough <recording>          Pro: turn a screen recording into a Loop walkthrough (MP4, poster, chapters)
+  loop <command>                   Pro: install Loop, the Mac app where your agents' questions reach you, and connect your agents (install, connect, status, update, disconnect)
+  world <id> [--print]             Seed this project's DESIGN.md from a world in the Impeccable catalog (the full catalog is Pro)
+  health on|off|forget|status      Pro and Team: save each full scan's counts to your account, or stop and delete them
+  foundations [path]               Check which product foundations this project has in place (the full set is Pro)
+  journeys <saved-journey-or-goal> Pro: one of your app's personas takes a journey through it and reports what they hit
 
 Options:
   --help       Show this help message
