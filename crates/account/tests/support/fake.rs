@@ -19,6 +19,10 @@ pub struct Knobs {
     pub entitled: bool,
     pub access_ttl: u64,
     pub omit_token_scope: bool,
+    /// When set, `POST /oauth/token` emits this `"sub"` value (default: `"user-1"`).
+    pub sub: Option<String>,
+    /// When true, `POST /oauth/token` omits `"sub"` entirely (simulates older servers).
+    pub omit_token_sub: bool,
     /// Design health switched on: `scopes_supported` lists `health:write`
     /// and the two `/cli/v1/health` routes answer (404 otherwise).
     pub health: bool,
@@ -26,17 +30,28 @@ pub struct Knobs {
     pub setup_denied: bool,
     pub taste: bool,
     pub taste_denied: bool,
+    /// Service runs Taste as an opt-in beta (`impeccable_taste_beta: true`).
+    pub taste_beta: bool,
+    /// When `taste_beta` is true, whether this person opted into Taste beta on
+    /// the server (so `/app/oauth/authorize` grants `taste:read` on consent).
+    pub taste_beta_joined: bool,
     pub foundations: bool,
     pub foundations_denied: bool,
     pub design: bool,
     pub design_denied: bool,
+    pub design_read: bool,
+    pub design_read_denied: bool,
     pub critiques: bool,
     pub critiques_denied: bool,
+    /// When true, OAuth metadata advertises `impeccable_critique_uploads: false`.
+    pub critique_uploads_off: bool,
+    /// When true, OAuth metadata omits `impeccable_critique_uploads` entirely (simulates older servers).
+    pub critique_uploads_omitted: bool,
     /// `scopes_supported` lists `worlds:read`.
     pub worlds: bool,
     /// The service's CLI sign-in also serves /mcp (`impeccable_cli_mcp`), listing the MCP scopes.
     pub cli_mcp: bool,
-    /// The service stops offering sign-in (`impeccable_sign_in_offered` false), as production does before launch.
+    /// The service stops offering sign-in (`impeccable_sign_in_open` false), as production does before launch.
     pub sign_in_closed: bool,
     /// Journeys switched on: `scopes_supported` lists `journeys:start`.
     pub journeys: bool,
@@ -103,12 +118,18 @@ pub struct Record {
     /// The `Impeccable-Project` header of each MCP call (`POST /mcp`).
     pub mcp_projects: Vec<Option<String>>,
     pub designs: Vec<serde_json::Value>,
+    /// Each `GET /cli/v1/design/file`: `(Impeccable-Project, If-None-Match)`.
+    pub design_file_reads: Vec<(Option<String>, Option<String>)>,
     /// The query of each browser landing on Your setup.
     pub setup_landings: Vec<String>,
     /// The query of each `GET /cli/v1/agents`.
     pub agents_reads: Vec<String>,
+    /// Each `GET /v1/worlds/roll`: `(query, X-Impeccable-Client, X-Impeccable-Telemetry, had_bearer)`.
+    pub world_rolls: Vec<(String, Option<String>, Option<String>, bool)>,
     /// Each JSON body sent to an extra route ([`Fake::route`]), with its path.
     pub bodies: Vec<(String, serde_json::Value)>,
+    /// Each request to an extra route ([`Fake::route`]): its path and its query.
+    pub routed: Vec<(String, String)>,
     codes: HashMap<String, (String, String, String)>,
     grant_scopes: HashMap<u64, String>,
     live_refresh: HashSet<String>,
@@ -158,6 +179,9 @@ pub struct Fake {
     pub url: String,
     pub knobs: Arc<Mutex<Knobs>>,
     pub record: Arc<Mutex<Record>>,
+    /// Every home `env` made, removed when the fake goes: a test that copies the debug binary
+    /// into a home leaks about 111 MiB a run without it.
+    homes: Mutex<Vec<TempHome>>,
 }
 
 impl Fake {
@@ -177,7 +201,7 @@ impl Fake {
                 std::thread::spawn(move || serve(stream, &u, &k, &r));
             }
         });
-        Fake { url, knobs, record }
+        Fake { url, knobs, record, homes: Mutex::new(Vec::new()) }
     }
 
     pub fn hits(&self, path: &str) -> usize {
@@ -232,7 +256,7 @@ impl Fake {
 
     /// An env for one test: a fresh IMPECCABLE_HOME, this service, the file backend.
     pub fn env(&self, name: &str) -> HashMap<String, String> {
-        let home = temp_home(name);
+        let home = temp_home(name).keep_in(&self.homes);
         // Someone who installed the skill already, globally: `login` only signs them in.
         let skill = home.join(".claude/skills/impeccable");
         std::fs::create_dir_all(&skill).unwrap();
@@ -264,12 +288,44 @@ impl Fake {
     }
 }
 
-pub fn temp_home(name: &str) -> PathBuf {
+/// A fresh folder under the system temp dir, removed when it goes out of scope (or, through
+/// [`Fake::env`], when the fake does).
+pub struct TempHome(PathBuf);
+
+impl TempHome {
+    /// Hands the folder to `homes` and returns its path, so it lives as long as that list.
+    fn keep_in(self, homes: &Mutex<Vec<TempHome>>) -> PathBuf {
+        let path = self.0.clone();
+        homes.lock().unwrap().push(self);
+        path
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for TempHome {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TempHome {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+pub fn temp_home(name: &str) -> TempHome {
     let dir =
         std::env::temp_dir().join(format!("impeccable-account-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    TempHome(dir)
 }
 
 /// What a browser does with the authorization URL: follow the consent
@@ -286,7 +342,7 @@ pub fn browser(url: &str) {
     });
 }
 
-fn b64(bytes: &[u8]) -> String {
+pub fn b64(bytes: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
@@ -358,6 +414,12 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
     if method == "GET" && path == "/cli/v1/setup" {
         record.lock().unwrap().setup_projects.push(headers.get("impeccable-project").cloned());
     }
+    if method == "GET" && path == "/cli/v1/design/file" {
+        record.lock().unwrap().design_file_reads.push((
+            headers.get("impeccable-project").cloned(),
+            headers.get("if-none-match").cloned(),
+        ));
+    }
     if method == "POST" && path == "/mcp" {
         record.lock().unwrap().mcp_projects.push(headers.get("impeccable-project").cloned());
     }
@@ -368,6 +430,7 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
         if path.starts_with("/cli/") && !authorized {
             (401, vec![], vec![])
         } else {
+            record.lock().unwrap().routed.push((path.to_string(), query.to_string()));
             if let Ok(sent) = serde_json::from_slice(&body) {
                 record.lock().unwrap().bodies.push((path.to_string(), sent));
             }
@@ -438,9 +501,64 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                 }
             }
 
-            ("GET", "/.well-known/oauth-authorization-server") => json(
-                200,
-                serde_json::json!({
+            ("GET", "/v1/worlds/roll") => {
+                let client_hdr = headers.get("x-impeccable-client").cloned();
+                let tel_hdr = headers.get("x-impeccable-telemetry").cloned();
+                let has_auth_header = headers.contains_key("authorization");
+                let mut r = record.lock().unwrap();
+                r.world_rolls.push((query.to_string(), client_hdr, tel_hdr, bearer.is_some()));
+                let invalid_auth = has_auth_header
+                    && !bearer.as_ref().is_some_and(|t| r.access.contains(t));
+                let pro = !invalid_auth
+                    && knobs.lock().unwrap().entitled
+                    && r.has_scope(bearer.as_deref(), "worlds:read");
+                drop(r);
+                if invalid_auth {
+                    (401, vec![("www-authenticate".into(), "Bearer".into())], vec![])
+                } else {
+                    let (id, form, approved, catalog, board, hero) = if pro {
+                        (
+                            "airbrushed-night-garden-stage-poster",
+                            "Airbrushed Night Garden Stage Poster",
+                            370,
+                            628,
+                            "https://impeccable.style/worlds/cards/airbrushed-night-garden-stage-poster-sm.webp",
+                            "https://impeccable.style/worlds/cards/airbrushed-night-garden-stage-poster-hero-sm.webp",
+                        )
+                    } else {
+                        (
+                            "swiss-grid-specimen",
+                            "Swiss Grid Specimen",
+                            306,
+                            564,
+                            "https://impeccable.style/worlds/cards/swiss-grid-specimen.webp",
+                            "https://impeccable.style/worlds/cards/swiss-grid-specimen-hero.webp",
+                        )
+                    };
+                    json(
+                        200,
+                        serde_json::json!({
+                            "poolRevision": "abcdef012345",
+                            "handId": "0123456789abcdef0123456789abcdef",
+                            "approvedCount": approved,
+                            "catalogCount": catalog,
+                            "challengers": [{
+                                "id": id,
+                                "form": form,
+                                "spark": "Test spark",
+                                "system": ["Rule one"],
+                                "webLeverage": "Test web leverage",
+                                "cardBoard": board,
+                                "cardHero": hero,
+                            }],
+                            "compositions": [],
+                        }),
+                    )
+                }
+            }
+
+            ("GET", "/.well-known/oauth-authorization-server") => {
+                let mut doc = serde_json::json!({
                     "issuer": issuer,
                     "authorization_endpoint": format!("{issuer}/app/oauth/authorize"),
                     "token_endpoint": format!("{issuer}/oauth/token"),
@@ -455,6 +573,7 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                         if k.foundations { scopes.push("foundations:write"); }
                         if k.taste { scopes.push("taste:read"); }
                         if k.design { scopes.push("design:write"); }
+                        if k.design_read { scopes.push("design:read"); }
                         if k.critiques { scopes.push("critiques:write"); }
                         if k.worlds { scopes.push("worlds:read"); }
                         if k.journeys { scopes.push("journeys:start"); }
@@ -466,9 +585,18 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                         scopes
                     }),
                     "impeccable_cli_mcp": knobs.lock().unwrap().cli_mcp,
-                    "impeccable_sign_in_offered": !knobs.lock().unwrap().sign_in_closed,
-                }),
-            ),
+                    "impeccable_taste_beta": knobs.lock().unwrap().taste_beta,
+                    "impeccable_sign_in_open": !knobs.lock().unwrap().sign_in_closed,
+                });
+                let (off, omitted) = {
+                    let k = knobs.lock().unwrap();
+                    (k.critique_uploads_off, k.critique_uploads_omitted)
+                };
+                if !omitted {
+                    doc["impeccable_critique_uploads"] = serde_json::Value::Bool(!off);
+                }
+                json(200, doc)
+            }
             ("GET", "/app/oauth/authorize") => {
                 let redirect = q.get("redirect_uri").cloned().unwrap_or_default();
                 let scope = q.get("scope").cloned().unwrap_or_default();
@@ -484,6 +612,7 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                         "foundations:write" => k.foundations,
                         "taste:read" => k.taste || k.cli_mcp,
                         "design:write" => k.design,
+                        "design:read" => k.design_read,
                         "worlds:read" => k.worlds,
                         "journeys:start" => k.journeys || k.cli_mcp,
                         "needs-you:read" | "needs-you:write" | "personas:read" | "personas:write" | "taste:write" | "artifacts:write" => k.cli_mcp,
@@ -509,19 +638,31 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                         (
                             q["code_challenge"].clone(),
                             redirect.clone(),
-                            scope
-                                .split_whitespace()
-                                .filter(|s| match *s {
-                                    "health:write" => !k.health_denied,
-                                    "setup:write" => !k.setup_denied,
-                                    "foundations:write" => !k.foundations_denied,
-                                    "taste:read" => !k.taste_denied,
-                                    "design:write" => !k.design_denied,
-                                    "critiques:write" => !k.critiques_denied,
-                                    _ => true,
-                                })
-                                .collect::<Vec<_>>()
-                                .join(" "),
+                            {
+                                let mut granted: Vec<&str> = scope
+                                    .split_whitespace()
+                                    .filter(|s| match *s {
+                                        "health:write" => !k.health_denied,
+                                        "setup:write" => !k.setup_denied,
+                                        "foundations:write" => !k.foundations_denied,
+                                        "taste:read" => !k.taste_denied && (!k.taste_beta || k.taste_beta_joined),
+                                        "taste:write" => !k.taste_denied && (!k.taste_beta || k.taste_beta_joined),
+                                        "design:write" => !k.design_denied,
+                                        "design:read" => !k.design_read_denied,
+                                        "critiques:write" => !k.critiques_denied,
+                                        _ => true,
+                                    })
+                                    .collect();
+                                if k.taste_beta && k.taste_beta_joined && !k.taste_denied {
+                                    if !granted.contains(&"taste:read") {
+                                        granted.push("taste:read");
+                                    }
+                                    if k.cli_mcp && !granted.contains(&"taste:write") {
+                                        granted.push("taste:write");
+                                    }
+                                }
+                                granted.join(" ")
+                            },
                         ),
                     );
                     let mut loc = url::Url::parse(&redirect).unwrap();
@@ -901,9 +1042,15 @@ fn token(
     {
         return json(400, serde_json::json!({ "error": "invalid_target" }));
     }
-    let (ttl, omit_scope, drops) = {
+    let (ttl, omit_scope, drops, sub, omit_sub) = {
         let k = knobs.lock().unwrap();
-        (k.access_ttl, k.omit_token_scope, k.refresh_drops.clone())
+        (
+            k.access_ttl,
+            k.omit_token_scope,
+            k.refresh_drops.clone(),
+            k.sub.clone(),
+            k.omit_token_sub,
+        )
     };
     let mut r = record.lock().unwrap();
     let grant = match form.get("grant_type").map(String::as_str) {
@@ -956,6 +1103,9 @@ fn token(
     r.access.insert(access.clone());
     r.live_refresh.insert(refresh.clone());
     let mut answer = serde_json::json!({ "access_token": access, "token_type": "Bearer", "expires_in": ttl, "refresh_token": refresh, "scope": r.grant_scopes.get(&grant).cloned().unwrap_or_default() });
+    if !omit_sub {
+        answer["sub"] = serde_json::json!(sub.as_deref().unwrap_or("user-1"));
+    }
     if omit_scope {
         answer.as_object_mut().unwrap().remove("scope");
     }
